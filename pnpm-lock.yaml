@@ -270,7 +270,7 @@ importers:
         version: 7.1.0(postcss@8.5.34)
     devDependencies:
       '@arethetypeswrong/core':
-        specifier: ^0.18.1
+        specifier: 0.18.5
         version: 0.18.5
       '@types/postcss-media-query-parser':
         specifier: 0.2.5
@@ -295,7 +295,7 @@ importers:
         version: 11.0.9
     devDependencies:
       '@arethetypeswrong/core':
-        specifier: ^0.18.1
+        specifier: 0.18.5
         version: 0.18.5
       '@rspack/core':
         specifier: 2.3.4
@@ -338,7 +338,7 @@ importers:
         version: link:../beasties
     devDependencies:
       '@arethetypeswrong/core':
-        specifier: ^0.18.1
+        specifier: 0.18.5
         version: 0.18.5
       publint:
         specifier: 0.3.25
