@@ -38,7 +38,7 @@
     "beasties": "workspace:^"
   },
   "devDependencies": {
-    "@arethetypeswrong/core": "^0.18.1",
+    "@arethetypeswrong/core": "0.18.5",
     "publint": "0.3.25",
     "rolldown": "1.3.4",
     "rollup": "4.69.0",
