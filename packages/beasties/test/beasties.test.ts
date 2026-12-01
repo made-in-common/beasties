@@ -1419,4 +1419,31 @@ describe('beasties', () => {
       expect(result).not.toMatch(/noscript[^>]*theme/)
     })
   })
+
+  describe('processCss()', () => {
+    it('returns only the inlined critical <style> elements', async () => {
+      const beasties = new Beasties({ reduceInlineStyles: true })
+      const css = await beasties.processCss(trim`
+        <html>
+          <head>
+            <style>
+              h1 { color: red; }
+              .unused { color: blue; }
+            </style>
+          </head>
+          <body><h1>Hello</h1></body>
+        </html>
+      `)
+
+      expect(css).toBe('<style>h1{color:red}</style>')
+      expect(css).not.toContain('<html>')
+      expect(css).not.toContain('.unused')
+    })
+
+    it('returns empty string when no styles are affected', async () => {
+      const beasties = new Beasties({ reduceInlineStyles: false })
+      const css = await beasties.processCss('<html><head><style>h1{color:red}</style></head><body><h1>Hello</h1></body></html>')
+      expect(css).toBe('')
+    })
+  })
 })
