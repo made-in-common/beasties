@@ -97,6 +97,10 @@ export function serializeDocument(document: HTMLDocument): string {
   return render(document, { decodeEntities: false })
 }
 
+export function serializeNodes(nodes: Node[]): string {
+  return render(nodes as AnyNode[], { decodeEntities: false })
+}
+
 declare module 'domhandler' {
   interface Node {
     nodeName: string

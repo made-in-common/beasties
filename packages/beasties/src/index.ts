@@ -24,7 +24,7 @@ import path from 'node:path'
 
 import { applyMarkedSelectors, markOnly, parseAnimationNames, parseStylesheet, resolveFontFamilies, serializeStylesheet, validateMediaQuery, walkStyleRules, walkStyleRulesWithReverseMirror } from './css'
 import { CRITTERS_DEPRECATION_WARNING, parseDirective } from './directives'
-import { createDocument, serializeDocument } from './dom'
+import { createDocument, serializeDocument, serializeNodes } from './dom'
 import { addTextCodepoints, createTextCodepoints, normalizeFontFamily, parseUnicodeRanges, toCodepointSet, unicodeRangeUsed } from './fonts'
 import { isSafeMediaValue } from './media'
 import { isAlwaysCriticalSelector, isUnevaluableSelectorError, normalizeCssSelector } from './selectors'
@@ -121,7 +121,7 @@ export default class Beasties {
   /**
    * Apply critical CSS processing to the html
    */
-  async process(html: string): Promise<string> {
+  private async processDocument(html: string): Promise<{ document: HTMLDocument, start: number }> {
     const start = Date.now()
 
     // Parse the generated HTML in a DOM we can mutate
@@ -173,8 +173,29 @@ export default class Beasties {
 
     await Promise.all(this.#pendingWrites)
 
+    return { document, start }
+  }
+
+  /**
+   * Inline critical CSS into the given HTML string.
+   */
+  async process(html: string): Promise<string> {
+    const { document, start } = await this.processDocument(html)
+
     // serialize the document back to HTML and we're done
     const output = serializeDocument(document)
+    const end = Date.now()
+    this.logger.info?.(`Time ${end - start}ms`)
+    return output
+  }
+
+  /**
+   * Extract and return only the inlined critical `<style>` elements for the given HTML string.
+   */
+  async processCss(html: string): Promise<string> {
+    const { document, start } = await this.processDocument(html)
+
+    const output = serializeNodes(this.getAffectedStyleTags(document))
     const end = Date.now()
     this.logger.info?.(`Time ${end - start}ms`)
     return output
