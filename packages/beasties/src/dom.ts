@@ -19,7 +19,7 @@ import type { AttributeSelector } from 'css-what'
 import type { AnyNode, ChildNode, Node, NodeWithChildren } from 'domhandler'
 import type { Logger } from './util'
 
-import { selectAll, selectOne } from 'css-select'
+import { is, selectAll, selectOne } from 'css-select'
 import { parse as selectorParser } from 'css-what'
 import render from 'dom-serializer'
 import { Element, isTag, Text } from 'domhandler'
@@ -409,6 +409,11 @@ function cachedQuerySelector(sel: string, node: Node) {
     return true
   }
 
+  // `selectOne` only looks at descendants, while the caches above include the container itself
+  if (isTag(node as AnyNode) && is(node as Element, sel, selectOptions)) {
+    return true
+  }
+
   return !!selectOne(sel, node as AnyNode, selectOptions)
 }
 
@@ -424,6 +429,11 @@ function parseRelevantSelectors(sel: string): AttributeSelector[] | null {
 
     const token = tokenGroup[0]
     if (token?.type === 'attribute' && (token.name === 'class' || token.name === 'id')) {
+      // the caches hold whole class names and ids, so only `.a` / `[class~=a]` and `#a` / `[id=a]`
+      // can be answered from them; `[class^=icon-]` and friends need a real match
+      if (!(token.name === 'class' ? token.action === 'element' : token.action === 'equals')) {
+        return null
+      }
       relevantTokens.push(token)
     }
   }

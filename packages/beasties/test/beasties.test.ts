@@ -504,6 +504,58 @@ describe('beasties', () => {
     expect(result).toMatchSnapshot()
   })
 
+  it('keeps rules whose class and id attribute selectors match part of the value', async () => {
+    const beasties = new Beasties({ reduceInlineStyles: false, path: '/' })
+    beasties.readFile = () => trim`
+      [class^="icon-"] { color: red; }
+      [class*=" icon-"] { color: green; }
+      [class|="lang"] { color: blue; }
+      [class$="-star"] { color: pink; }
+      [id^="nav-"] { color: gray; }
+      [class="a b"] { color: teal; }
+      [class^="missing-"] { color: black; }
+      [id*="missing"] { color: white; }
+    `
+    const result = await beasties.process(trim`
+      <html>
+        <head><link rel="stylesheet" href="/style.css"></head>
+        <body>
+          <i class="icon-star"></i>
+          <i class="x icon-star"></i>
+          <i class="lang-en"></i>
+          <div id="nav-main" class="a b"></div>
+        </body>
+      </html>
+    `)
+    expect(result).toContain('[class^="icon-"]{color:red}')
+    expect(result).toContain('[class*=" icon-"]{color:green}')
+    expect(result).toContain('[class|="lang"]{color:blue}')
+    expect(result).toContain('[class$="-star"]{color:pink}')
+    expect(result).toContain('[id^="nav-"]{color:gray}')
+    expect(result).toContain('[class="a b"]{color:teal}')
+    expect(result).not.toContain('missing')
+  })
+
+  it('keeps rules with partial class and id attribute selectors that match the container itself', async () => {
+    const beasties = new Beasties({ reduceInlineStyles: false, path: '/' })
+    beasties.readFile = () => trim`
+      [class="hero"] { color: red; }
+      [class^="he"] { color: green; }
+      [id^="ro"] { color: blue; }
+      [class^="missing"] { color: black; }
+    `
+    const result = await beasties.process(trim`
+      <html class="hero" id="root">
+        <head><link rel="stylesheet" href="/style.css"></head>
+        <body><p>Hello</p></body>
+      </html>
+    `)
+    expect(result).toContain('[class="hero"]{color:red}')
+    expect(result).toContain('[class^="he"]{color:green}')
+    expect(result).toContain('[id^="ro"]{color:blue}')
+    expect(result).not.toContain('missing')
+  })
+
   it('works with at-rules (@layer)', async () => {
     const logger: Logger = {
       warn: () => {},
