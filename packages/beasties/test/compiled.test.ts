@@ -1167,13 +1167,14 @@ describe('compiled beasties (compiler + runtime)', () => {
     })
 
     it('finds links after comments and scripts that a browser has already closed', () => {
-      for (const before of ['<!-->', '<!--->', '<!---->', '<!-- a --!>', '<!-- a <!-- b -->', '<script>a<!--b--></script>', '<script><!--><script></script>']) {
+      for (const before of ['<!-->', '<!--->', '<!---->', '<!-- a --!>', '<!-- a <!-- b -->', '<script>a<!--b--></script>', '<script><!--><script></script>', '<script>"</p>"</script>']) {
         expect(processor({ preload: 'media' }).process(doc(before + LINK)), before).toContain(`${LINK.slice(0, -1)} media="print"`)
       }
     })
 
     it('only processes links in the document head', () => {
-      for (const html of [doc('', LINK), doc(`<template></template>${LINK}`), doc(`text${LINK}`)]) {
+      // text, a `<` that opens no tag, and `</body>`, `</html>` or `</br>` all start the body
+      for (const html of [doc('', LINK), doc(`<template></template>${LINK}`), doc(`text${LINK}`), doc(`< ${LINK}`), doc(`</body>${LINK}`), doc(`</html>${LINK}`), doc(`</br>${LINK}`)]) {
         expect(processor({ preload: 'media' }).process(html)).toBe(html)
       }
     })
@@ -1216,6 +1217,55 @@ describe('compiled beasties (compiler + runtime)', () => {
     it('ignores data-beasties-skip on link markup that is not a tag', () => {
       const html = doc(`<!-- <link rel="stylesheet" href="/style.css" data-beasties-skip> -->${LINK}`)
       expect(processor().extract(html).css).toBe('h1{color:blue}')
+    })
+
+    it('matches tag names, attribute names and the rel keyword ASCII case-insensitively', () => {
+      const result = processor({ preload: 'media' }).process(doc('<LINK REL="StyleSheet" HREF="/style.css">'))
+      expect(result).toContain(`<link REL="StyleSheet" HREF="/style.css" media="print" onload="this.media='all'">`)
+      expect(result).toContain('<noscript><link REL="StyleSheet" HREF="/style.css"></noscript>')
+    })
+
+    it('leaves links that are neither stylesheets nor font preloads alone', () => {
+      const others = '<link rel="icon" href="/favicon.ico"><link rel="preload" as="image" href="/hero.jpg">'
+      const result = processor({ preload: 'media' }).process(doc(others + LINK))
+      expect(result).toContain(`${others}<style>h1{color:blue}</style>${LINK.slice(0, -1)} media="print"`)
+    })
+
+    it('skips a byte order mark at the start of the document', () => {
+      const result = processor({ preload: 'media' }).process(`\uFEFF${doc(LINK)}`)
+      expect(result.startsWith('\uFEFF<!DOCTYPE html><html><head><style>h1{color:blue}</style>')).toBe(true)
+      expect(result).toContain(`${LINK.slice(0, -1)} media="print"`)
+    })
+
+    it('reads processing instructions and malformed end tags as bogus comments', () => {
+      for (const before of ['<?xml version="1.0"?>', `<?${LINK}`, '</>', `</ ${LINK}`, '</1>']) {
+        const result = processor({ preload: 'media' }).process(doc(before + LINK))
+        expect(result, before).toContain(`${before}<style>h1{color:blue}</style>${LINK.slice(0, -1)} media="print"`)
+      }
+    })
+
+    it('leaves link markup alone in a tag, comment or element that the end of the document cuts off', () => {
+      for (const tail of [
+        '<meta content="<link rel=stylesheet href=/style.css>',
+        '<link rel="stylesheet" href="/style.css"',
+        `<!-- ${LINK}`,
+        `<title>${LINK}`,
+        `<style>${LINK}`,
+        `<script>${LINK}`,
+        '<?xml version="1.0"',
+        '</head',
+        '\n',
+      ]) {
+        const result = processor({ preload: 'media' }).process(`<html><head>${LINK}${tail}`)
+        expect(result.endsWith(`<noscript>${LINK}</noscript>${tail}`), tail).toBe(true)
+      }
+    })
+
+    it('appends to the end of a document that has no closing </body>', () => {
+      for (const end of ['<h1>hi</h1>', '<main><h1>hi</h1></main>', '<h1>hi</h1>text']) {
+        const html = `<html><head>${LINK}</head><body>${end}`
+        expect(processor().process(html).endsWith(`${end}${LINK}`), end).toBe(true)
+      }
     })
   })
 })
