@@ -364,7 +364,7 @@ Tags, classes, ids and attributes are collected, then critical CSS is spliced in
 
 Create the processor once and reuse it. Anything that varies per response, like a CSP nonce, belongs in the `process()` call instead.
 
-Stylesheet links are read from the document head the way a browser tokenizes it, so link markup inside a comment, a `<script>`, `<style>`, `<noscript>` or `<title>`, or another tag's attribute value is left alone, as are links after whatever starts the body. Rewritten links are written out again from their parsed attributes.
+Stylesheet links are read from the document head the way a browser tokenizes it, so link markup inside a comment, a `<script>`, `<style>`, `<noscript>` or `<title>`, or another tag's attribute value is left alone, as are links in a `<template>` and links after whatever starts the body. Rewritten and moved links are written out again from their parsed attributes.
 
 Without a DOM, selectors do not apply with 100% accuracy. Simple selectors (a single class, id, tag, or attribute presence) are decided by presence in those token sets; combinators, compound selectors like `.a.b`, and attribute values compile to a small match program that runs during the same scan, using the open-element stack for ancestor and sibling context. Set `exact: false` at compile time to fall back to token presence only, which over-inlines combinator selectors but is cheaper and safer.
 

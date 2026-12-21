@@ -617,6 +617,8 @@ describe('compiled beasties (compiler + runtime)', () => {
         `<!--${'-'.repeat(64_000)}-->`,
         `<script>${'<!--<script>-->'.repeat(8_000)}</script>`,
         `<meta content="${'<link '.repeat(16_000)}">`,
+        `<template>${'<'.repeat(64_000)}</template>`,
+        '&#32;'.repeat(16_000),
       ]) {
         const html = `<html><head>${filler}<link rel="stylesheet" href="/style.css"></head><body><h1>hi</h1></body></html>`
 
@@ -1174,8 +1176,54 @@ describe('compiled beasties (compiler + runtime)', () => {
 
     it('only processes links in the document head', () => {
       // text, a `<` that opens no tag, and `</body>`, `</html>` or `</br>` all start the body
-      for (const html of [doc('', LINK), doc(`<template></template>${LINK}`), doc(`text${LINK}`), doc(`< ${LINK}`), doc(`</body>${LINK}`), doc(`</html>${LINK}`), doc(`</br>${LINK}`)]) {
+      for (const html of [doc('', LINK), doc(`text${LINK}`), doc(`< ${LINK}`), doc(`</body>${LINK}`), doc(`</html>${LINK}`), doc(`</br>${LINK}`)]) {
         expect(processor({ preload: 'media' }).process(html)).toBe(html)
+      }
+    })
+
+    it('reads character references to whitespace in the head as whitespace', () => {
+      for (const space of ['&#32;', '&#x20;', '&#X9;', '&#0013;', '&#xC;', '&#10', '&Tab;', '&NewLine;']) {
+        const result = processor({ preload: 'media' }).process(doc(space + LINK))
+        expect(result, space).toContain(`${space}<style>h1{color:blue}</style>${LINK.slice(0, -1)} media="print"`)
+      }
+      for (const text of ['&#160;', '&nbsp;', '&#0;', '&#320;', '&#x200;', '&tab;', '&Tab', '&#;']) {
+        const html = doc(text + LINK)
+        expect(processor({ preload: 'media' }).process(html), text).toBe(html)
+      }
+    })
+
+    it('reads past a template in the head, leaving the links in its contents alone', () => {
+      const hidden = ['iframe', 'noembed', 'noframes', 'noscript', 'script', 'style', 'textarea', 'title', 'xmp']
+        .map(name => `<template><${name}></template>${LINK}</${name}></template>`)
+      for (const template of [
+        '<template></template>',
+        `<template>${LINK}</template>`,
+        `<template><template>${LINK}</template>${LINK}</template>`,
+        `<template><p title="</template>">a < b <${LINK}</p></template>`,
+        `<template><!-- </template> -->${LINK}</template>`,
+        `<template><table><tr><td></head></body></html></br>${LINK}</template>`,
+        ...hidden,
+      ]) {
+        const result = processor({ preload: 'media' }).process(doc(template + LINK))
+        expect(result, template).toContain(`${template}<style>h1{color:blue}</style>${LINK.slice(0, -1)} media="print"`)
+      }
+    })
+
+    it('stops at template contents that only a tree builder can read past', () => {
+      // whether the link after each `</template>` here is a tag takes the tree
+      // builder to tell, and for `<select>` the browser too
+      for (const template of [
+        `<template><col><style><!--</style></template>${LINK}--></template>`,
+        `<template><svg><style><!--</style></template>${LINK}--></style></svg></template>`,
+        `<template><math><style><!--</style></template>${LINK}--></style></math></template>`,
+        `<template><svg><![CDATA[></template>${LINK}]]></svg></template>`,
+        `<template><select><style><!--</style></template>${LINK}--></select></template>`,
+        `<template><plaintext></template>${LINK}`,
+      ]) {
+        const html = doc(template)
+        for (const preload of STRATEGIES) {
+          expect(processor({ preload }).process(html), `${template} ${preload}`).toBe(html)
+        }
       }
     })
 
@@ -1186,11 +1234,14 @@ describe('compiled beasties (compiler + runtime)', () => {
     })
 
     it('escapes markup in the attributes of the tags it writes', () => {
-      const result = processor({ preload: 'media' }).process(doc(`<link rel=stylesheet href='/style.css' title='a "b" </noscript><i>'>`))
+      const html = doc(`<link rel=stylesheet href='/style.css' title='a "b" </noscript><i>'>`)
       const written = '<link rel="stylesheet" href="/style.css" title="a &quot;b&quot; &lt;/noscript&gt;&lt;i&gt;"'
+      const result = processor({ preload: 'media' }).process(html)
       expect(result).toContain(`${written} media="print" onload="this.media='all'">`)
       expect(result).toContain(`<noscript>${written}></noscript>`)
       expect(result.match(/<\/noscript/g)).toHaveLength(1)
+      // a link moved to the end of the body is written the same way
+      expect(processor({ preload: 'body' }).process(html)).toContain(`<h1>hi</h1>${written}></body>`)
     })
 
     it('drops attribute names that only malformed markup produces', () => {
@@ -1212,6 +1263,14 @@ describe('compiled beasties (compiler + runtime)', () => {
 
       const trailing = `<html><head>${LINK}</head><body><h1>hi</h1><script>"</body>"</script></body>\n</html>\n`
       expect(processor().process(trailing)).toContain(`<script>"</body>"</script>${LINK}</body>\n</html>\n`)
+    })
+
+    it('appends before the closing </body> when the document then ends inside a comment or tag', () => {
+      for (const tail of ['<!--', '\n<!-- a', '<!x', '<?x', '</ x', '<div class="']) {
+        const html = `<html><head>${LINK}</head><body><h1>hi</h1></body></html>${tail}`
+        expect(processor().process(html).endsWith(`<h1>hi</h1>${LINK}</body></html>${tail}`), tail).toBe(true)
+        expect(processor({ preload: 'media-script' }).process(html).endsWith(`</script></body></html>${tail}`), tail).toBe(true)
+      }
     })
 
     it('ignores data-beasties-skip on link markup that is not a tag', () => {
@@ -1262,7 +1321,9 @@ describe('compiled beasties (compiler + runtime)', () => {
     })
 
     it('appends to the end of a document that has no closing </body>', () => {
-      for (const end of ['<h1>hi</h1>', '<main><h1>hi</h1></main>', '<h1>hi</h1>text']) {
+      // nor before one in an attribute value, script or comment, where the
+      // appended markup would close what holds it
+      for (const end of ['<h1>hi</h1>', '<main><h1>hi</h1></main>', '<h1>hi</h1>text', `<p title="</body x='">hi</p>`, '<p title="</body><!--">hi</p>', `<script>"</body x='"</script>`, `<!-- </body x=' -->`, '<h1 title="</body><style>']) {
         const html = `<html><head>${LINK}</head><body>${end}`
         expect(processor().process(html).endsWith(`${end}${LINK}`), end).toBe(true)
       }

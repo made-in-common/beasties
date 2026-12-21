@@ -990,14 +990,29 @@ interface HeadScan {
 }
 
 /** Elements that a browser keeps in the head, rather than taking them to start the body */
-const HEAD_ELEMENTS = new Set(['html', 'head', 'base', 'basefont', 'bgsound', 'link', 'meta', 'title', 'noscript', 'noframes', 'style', 'script'])
+const HEAD_ELEMENTS = new Set(['html', 'head', 'base', 'basefont', 'bgsound', 'link', 'meta', 'title', 'noscript', 'noframes', 'style', 'script', 'template'])
 
 /**
- * Head elements whose contents are raw text or RCDATA, so they hold no tags or
+ * Elements whose contents are raw text or RCDATA, so they hold no tags or
  * comments until their end tag. `<noscript>` is one only with scripting
  * enabled, which is how the browsers that run the injected loaders read it.
  */
-const HEAD_TEXT_ELEMENTS = new Set(['title', 'noscript', 'noframes', 'style'])
+const TEXT_ELEMENTS = new Set(['title', 'noscript', 'noframes', 'style', 'iframe', 'noembed', 'textarea', 'xmp'])
+
+/**
+ * Elements in template contents after which only a tree builder can tell
+ * where the template ends: foreign content, `<col>` (which can leave the
+ * template ignoring the start tags after it), `<select>` (whose contents
+ * browsers no longer parse alike) and `<plaintext>`, which never ends
+ */
+const TEMPLATE_STOP_ELEMENTS = new Set(['col', 'math', 'plaintext', 'select', 'svg'])
+
+/**
+ * A character reference that decodes to whitespace, which a browser reads in
+ * the head like the whitespace itself: `&Tab;`, `&NewLine;` or a numeric one,
+ * whose `;` is optional
+ */
+const SPACE_REFERENCE_RE = /&(?:#(?:0*(?:9|1[023]|32)(?!\d)|[xX]0*(?:[9AaCcDd]|20)(?![\dA-Fa-f]));?|Tab;|NewLine;)/y
 
 const ASCII_UPPER_RE = /[A-Z]/g
 const ATTR_ESCAPE_RE = /["<>]/g
@@ -1019,6 +1034,19 @@ function asciiLowercase(value: string): string {
 function skipHtmlSpace(html: string, pos: number): number {
   while (pos < html.length && isHtmlSpace(html.charCodeAt(pos))) {
     pos++
+  }
+  return pos
+}
+
+/** Like `skipHtmlSpace`, also skipping character references to whitespace */
+function skipHeadSpace(html: string, pos: number): number {
+  pos = skipHtmlSpace(html, pos)
+  while (html.charCodeAt(pos) === 0x26) {
+    SPACE_REFERENCE_RE.lastIndex = pos
+    if (!SPACE_REFERENCE_RE.test(html)) {
+      break
+    }
+    pos = skipHtmlSpace(html, SPACE_REFERENCE_RE.lastIndex)
   }
   return pos
 }
@@ -1201,26 +1229,27 @@ function scriptDataEnd(html: string, pos: number): number {
  * tokenizer states its elements switch to are the raw text, RCDATA and script
  * data handled here, so every `<link>` this returns is one a browser parses as
  * a tag, and never text inside a comment, raw text or another tag's attribute
- * value. Anything else, such as `<template>`, ends the scan early, leaving the
- * links after it alone.
+ * value. The links in a `<template>`'s contents are inert and skipped, and an
+ * element there that only a tree builder can read past, like `<svg>`, ends
+ * the scan early, leaving the links after it alone.
  */
 function scanHead(html: string): HeadScan {
   const links: LinkTag[] = []
   const length = html.length
+  // open `<template>` elements, whose contents are parsed by other rules
+  let templates = 0
   // a byte order mark is not document content
   let i = html.charCodeAt(0) === 0xFEFF ? 1 : 0
   while (i < length) {
     const lt = html.indexOf('<', i)
-    const textEnd = lt === -1 ? length : lt
-    for (; i < textEnd; i++) {
-      if (!isHtmlSpace(html.charCodeAt(i))) {
-        // text other than whitespace starts the body
-        return { links, headClose: -1 }
-      }
+    if (templates === 0 && skipHeadSpace(html, i) < (lt === -1 ? length : lt)) {
+      // text other than whitespace starts the body
+      return { links, headClose: -1 }
     }
     if (lt === -1) {
       break
     }
+    i = lt
 
     const next = html.charCodeAt(i + 1)
     if (next === 0x21) {
@@ -1243,30 +1272,42 @@ function scanHead(html: string): HeadScan {
       if (!tag) {
         break
       }
-      if (tag.name === 'head') {
+      if (templates > 0) {
+        if (tag.name === 'template') {
+          templates--
+        }
+      }
+      else if (tag.name === 'head') {
         return { links, headClose: i }
       }
-      if (tag.name === 'body' || tag.name === 'html' || tag.name === 'br') {
+      else if (tag.name === 'body' || tag.name === 'html' || tag.name === 'br') {
         break
       }
-      // any other end tag is ignored in the head
+      // any other end tag is ignored, in the head and in template contents alike
       i = tag.end
       continue
     }
     if (!isAsciiAlpha(next)) {
       // a `<` that opens no tag is text
-      break
+      if (templates === 0) {
+        break
+      }
+      i++
+      continue
     }
 
     const tag = readTag(html, i + 1)
-    if (!tag || !HEAD_ELEMENTS.has(tag.name)) {
+    if (!tag || (templates === 0 ? !HEAD_ELEMENTS.has(tag.name) : TEMPLATE_STOP_ELEMENTS.has(tag.name))) {
       break
     }
-    if (tag.name === 'link') {
+    if (tag.name === 'template') {
+      templates++
+    }
+    else if (tag.name === 'link' && templates === 0) {
       links.push({ start: i, end: tag.end, attrs: tag.attrs, selfClosing: tag.selfClosing })
     }
     i = tag.end
-    if (tag.name === 'script' || HEAD_TEXT_ELEMENTS.has(tag.name)) {
+    if (tag.name === 'script' || TEXT_ELEMENTS.has(tag.name)) {
       const close = tag.name === 'script' ? scriptDataEnd(html, i) : rawTextEnd(html, i, tag.name)
       if (close === -1) {
         break
@@ -1336,11 +1377,16 @@ function serializeLink(attrs: TagAttr[], selfClosing: boolean): string {
 /**
  * Where to append to the body: before a `</body>` that only whitespace and
  * `</html>` follow, and otherwise at the end of the document, which a browser
- * also appends to the body. Text such as `</body>` inside a later comment,
- * script or attribute value is never taken for the end of the body.
+ * also appends to the body. A `</body>` further back may be text inside a
+ * comment, script or attribute value, so it is never taken for the end of the
+ * body. A comment or tag that the end of the document cuts off would take in
+ * anything appended after it, and is not counted as following the `</body>`.
  */
 function bodyAppendIndex(html: string): number {
-  let end = skipHtmlSpaceBackward(html, html.length)
+  // after the last `>`, a `<` can only open a comment or tag that never ends
+  const closed = html.lastIndexOf('>') + 1
+  const cutOff = html.charCodeAt(skipHtmlSpace(html, closed)) === 0x3C
+  let end = skipHtmlSpaceBackward(html, cutOff ? closed : html.length)
   const htmlClose = endTagBefore(html, end, 'html')
   if (htmlClose !== -1) {
     end = skipHtmlSpaceBackward(html, htmlClose)
@@ -1603,15 +1649,17 @@ export function createProcessor(plans: Array<CompiledSheet | CompactPlan>, optio
 
       const rawMedia = attrValue(attrs, 'media')
       const media = rawMedia && isSafeMediaValue(rawMedia) ? rawMedia : undefined
-      // edited and copied tags are written from the parsed attributes, so a
-      // value that merely contains attribute-like text is never edited
+      // edited, copied and moved tags are written from the parsed attributes,
+      // so a value that merely contains attribute-like text is never edited
       const write = (edited: TagAttr[]) => serializeLink(edited, selfClosing)
       let newTag = tag
       let noscriptFallback = false
       let scriptAfter: string | undefined
 
       if (strategy === 'body') {
-        bodyAppends.push(tag)
+        // written again like the copies: the end of the document may be inside
+        // a comment or script, which a `-->` or `</script>` in a value would end
+        bodyAppends.push(write(attrs))
         newTag = ''
       }
       else if (strategy === 'media-script') {
