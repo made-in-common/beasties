@@ -610,6 +610,24 @@ describe('compiled beasties (compiler + runtime)', () => {
       expect(result).toContain('<style>h1{color:blue}</style>')
     })
 
+    it('tokenizes the head in linear time', () => {
+      const { process } = createProcessor([sheet()], { preload: 'media' })
+      for (const filler of [
+        `<style>${'</'.repeat(32_000)}</style>`,
+        `<!--${'-'.repeat(64_000)}-->`,
+        `<script>${'<!--<script>-->'.repeat(8_000)}</script>`,
+        `<meta content="${'<link '.repeat(16_000)}">`,
+      ]) {
+        const html = `<html><head>${filler}<link rel="stylesheet" href="/style.css"></head><body><h1>hi</h1></body></html>`
+
+        const start = performance.now()
+        const result = process(html)
+        expect(performance.now() - start, filler.slice(0, 16)).toBeLessThan(500)
+
+        expect(result).toContain('<link rel="stylesheet" href="/style.css" media="print"')
+      }
+    })
+
     // matcher state used to grow quadratically with the input: descendant
     // positions were copied into every open frame, so a few KB of nested
     // markup could exhaust an SSR worker's heap, and general-sibling positions
@@ -1108,6 +1126,96 @@ describe('compiled beasties (compiler + runtime)', () => {
       const roundTripped = JSON.parse(JSON.stringify(sheet))
       const html = fs.readFileSync(path.join(fixtureDir, 'index.html'), 'utf-8')
       expect(renderCriticalCss(roundTripped, scanHtml(html), {}).css).toBe(renderCriticalCss(sheet, scanHtml(html), {}).css)
+    })
+  })
+
+  describe('link discovery', () => {
+    const LINK = '<link rel="stylesheet" href="/style.css">'
+    const STRATEGIES = [undefined, false, 'body', 'media', 'media-script', 'swap', 'swap-high', 'swap-low', 'js', 'js-lazy'] as const
+    const processor = (options: Parameters<typeof createProcessor>[1] = {}) =>
+      createProcessor([compileSheet('h1 { color: blue; }', { href: 'style.css' })], options)
+    const doc = (head: string, body = '<h1>hi</h1>') => `<!DOCTYPE html><html><head>${head}</head><body>${body}</body></html>`
+
+    it('leaves link markup that a browser does not parse as a tag untouched', () => {
+      const decoys = [
+        '<meta name="description" content="<link rel=stylesheet href=/style.css>">',
+        `<meta property="og:title" content='${LINK}'>`,
+        `<!-- ${LINK} -->`,
+        `<!--!>${LINK}-->`,
+        `<!-- --!->${LINK}-->`,
+        `<title>${LINK}</title>`,
+        `<style>/* ${LINK} */</style>`,
+        `<noscript>${LINK}</noscript>`,
+        `<noframes>${LINK}</noframes>`,
+        `<script>document.write('${LINK}')</script>`,
+        `<script><!--<script></script>${LINK}--></script>`,
+      ].join('')
+      for (const preload of STRATEGIES) {
+        const result = processor({ preload }).process(doc(decoys + LINK))
+        expect(result.startsWith(`<!DOCTYPE html><html><head>${decoys}`), String(preload)).toBe(true)
+        expect(result, String(preload)).toContain('<style>h1{color:blue}</style>')
+      }
+    })
+
+    it('leaves link markup in html and body attributes untouched', () => {
+      const html = `<html lang="<link rel=stylesheet href=/style.css>"><head>${LINK}</head><body class="<link rel=stylesheet href=/style.css>"><h1>hi</h1></body></html>`
+      for (const preload of STRATEGIES) {
+        const result = processor({ preload }).process(html)
+        expect(result.startsWith('<html lang="<link rel=stylesheet href=/style.css>"><head>'), String(preload)).toBe(true)
+        expect(result, String(preload)).toContain('<body class="<link rel=stylesheet href=/style.css>"><h1>hi</h1>')
+      }
+    })
+
+    it('finds links after comments and scripts that a browser has already closed', () => {
+      for (const before of ['<!-->', '<!--->', '<!---->', '<!-- a --!>', '<!-- a <!-- b -->', '<script>a<!--b--></script>', '<script><!--><script></script>']) {
+        expect(processor({ preload: 'media' }).process(doc(before + LINK)), before).toContain(`${LINK.slice(0, -1)} media="print"`)
+      }
+    })
+
+    it('only processes links in the document head', () => {
+      for (const html of [doc('', LINK), doc(`<template></template>${LINK}`), doc(`text${LINK}`)]) {
+        expect(processor({ preload: 'media' }).process(html)).toBe(html)
+      }
+    })
+
+    it('edits only the attributes of the link itself', () => {
+      const result = processor({ preload: 'media' }).process(doc('<link rel="stylesheet" href="/style.css" title="media=x onload=y id=z">'))
+      expect(result).toContain(`<link rel="stylesheet" href="/style.css" title="media=x onload=y id=z" media="print" onload="this.media='all'">`)
+      expect(result).toContain('<noscript><link rel="stylesheet" href="/style.css" title="media=x onload=y id=z"></noscript>')
+    })
+
+    it('escapes markup in the attributes of the tags it writes', () => {
+      const result = processor({ preload: 'media' }).process(doc(`<link rel=stylesheet href='/style.css' title='a "b" </noscript><i>'>`))
+      const written = '<link rel="stylesheet" href="/style.css" title="a &quot;b&quot; &lt;/noscript&gt;&lt;i&gt;"'
+      expect(result).toContain(`${written} media="print" onload="this.media='all'">`)
+      expect(result).toContain(`<noscript>${written}></noscript>`)
+      expect(result.match(/<\/noscript/g)).toHaveLength(1)
+    })
+
+    it('drops attribute names that only malformed markup produces', () => {
+      // `disabled/=x` reads as `disabled` and an attribute named `=x`, and `a</>` as one named `a<` on a self-closing tag
+      const result = processor({ preload: 'media' }).process(doc('<link rel="stylesheet" href="/style.css" disabled/=x a</>'))
+      expect(result).toContain(`<link rel="stylesheet" href="/style.css" disabled media="print" onload="this.media='all'"/>`)
+      expect(result).toContain('<noscript><link rel="stylesheet" href="/style.css" disabled/></noscript>')
+    })
+
+    it('keeps the first of duplicate attributes, as a browser does', () => {
+      const result = processor().process(doc('<link id="a" rel="stylesheet" href="/style.css" id="b" rel="preload">'))
+      expect(result).toContain('<link id="a" rel="preload" href="/style.css" as="style">')
+      expect(result).toContain(`${LINK}</body>`)
+    })
+
+    it('appends to the body before a closing </body> only at the end of the document', () => {
+      const commented = `<html><head>${LINK}</head><body><h1>hi</h1></body></html><!-- </body> -->`
+      expect(processor().process(commented).endsWith(`<!-- </body> -->${LINK}`)).toBe(true)
+
+      const trailing = `<html><head>${LINK}</head><body><h1>hi</h1><script>"</body>"</script></body>\n</html>\n`
+      expect(processor().process(trailing)).toContain(`<script>"</body>"</script>${LINK}</body>\n</html>\n`)
+    })
+
+    it('ignores data-beasties-skip on link markup that is not a tag', () => {
+      const html = doc(`<!-- <link rel="stylesheet" href="/style.css" data-beasties-skip> -->${LINK}`)
+      expect(processor().extract(html).css).toBe('h1{color:blue}')
     })
   })
 })

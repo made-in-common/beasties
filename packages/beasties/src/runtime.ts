@@ -941,10 +941,6 @@ function fingerprintTokens(tokens: DocumentTokens): string {
 }
 
 const CSS_HREF_RE = /\.css(?:[?#]|$)/i
-const LINK_TAG_RE = /<link\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi
-const REL_STYLESHEET_RE = /\brel\s*=\s*(?:"stylesheet"|'stylesheet'|stylesheet(?=[\s>]))/i
-const REL_PRELOAD_RE = /\brel\s*=\s*(?:"preload"|'preload'|preload(?=[\s>]))/i
-const AS_FONT_RE = /\bas\s*=\s*(?:"font"|'font'|font(?=[\s>]))/i
 
 const CSS_LOADER_PREAMBLE = 'function $loadcss(u,m,l){(l=document.createElement(\'link\')).rel=\'stylesheet\';l.href=u;document.head.appendChild(l)}'
 const CSS_LOADER_LAZY_PREAMBLE = CSS_LOADER_PREAMBLE.replace(
@@ -956,65 +952,425 @@ const CSS_LOADER_INVOKE = '$loadcss(document.currentScript.dataset.href,document
 const DEFERRED_MEDIA_ATTR = 'data-beasties-media'
 const DEFERRED_MEDIA_SCRIPT = `document.querySelectorAll('link[${DEFERRED_MEDIA_ATTR}]').forEach(function(l){l.media=l.getAttribute('${DEFERRED_MEDIA_ATTR}');l.removeAttribute('${DEFERRED_MEDIA_ATTR}')})`
 
-function attrValueRegex(name: string): RegExp {
-  return new RegExp(`(^|\\s)(${name})\\s*=\\s*("[^"]*"|'[^']*'|[^\\s>]+)`, 'i')
-}
-
-function attrNameRegex(name: string): RegExp {
-  return new RegExp(`(^|\\s)${name}(?=[\\s/>=])`, 'i')
-}
-
 function escapeAttr(value: string): string {
   return value.replace(/"/g, '&quot;')
 }
 
-/** Get a (raw, un-decoded) attribute value from a tag string */
-function getAttr(tag: string, name: string): string | null {
-  const match = tag.match(attrValueRegex(name))
-  if (match) {
-    const raw = match[3]!
-    if (raw[0] === '"' || raw[0] === '\'') {
-      return raw.slice(1, -1)
+/** An attribute as the HTML tokenizer reads it, with its value left raw (not entity-decoded) */
+interface TagAttr {
+  /** ASCII-lowercased, as a browser stores it */
+  name: string
+  /** As written in the document */
+  rawName: string
+  /** `null` for an attribute written without a value */
+  value: string | null
+}
+
+interface ScannedTag {
+  /** ASCII-lowercased */
+  name: string
+  /** Index just past the tag's closing `>` */
+  end: number
+  attrs: TagAttr[]
+  selfClosing: boolean
+}
+
+interface LinkTag {
+  start: number
+  end: number
+  attrs: TagAttr[]
+  selfClosing: boolean
+}
+
+interface HeadScan {
+  /** `<link>` start tags that a browser parses as elements of the head */
+  links: LinkTag[]
+  /** Index of the `</head>` end tag that closes the head, or -1 */
+  headClose: number
+}
+
+/** Elements that a browser keeps in the head, rather than taking them to start the body */
+const HEAD_ELEMENTS = new Set(['html', 'head', 'base', 'basefont', 'bgsound', 'link', 'meta', 'title', 'noscript', 'noframes', 'style', 'script'])
+
+/**
+ * Head elements whose contents are raw text or RCDATA, so they hold no tags or
+ * comments until their end tag. `<noscript>` is one only with scripting
+ * enabled, which is how the browsers that run the injected loaders read it.
+ */
+const HEAD_TEXT_ELEMENTS = new Set(['title', 'noscript', 'noframes', 'style'])
+
+const ASCII_UPPER_RE = /[A-Z]/g
+const ATTR_ESCAPE_RE = /["<>]/g
+const ATTR_ESCAPES: Record<string, string> = { '"': '&quot;', '<': '&lt;', '>': '&gt;' }
+
+/** The HTML tokenizer's whitespace, which is narrower than `\s` */
+function isHtmlSpace(code: number): boolean {
+  return code === 0x09 || code === 0x0A || code === 0x0C || code === 0x0D || code === 0x20
+}
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A)
+}
+
+function asciiLowercase(value: string): string {
+  return value.replace(ASCII_UPPER_RE, char => char.toLowerCase())
+}
+
+function skipHtmlSpace(html: string, pos: number): number {
+  while (pos < html.length && isHtmlSpace(html.charCodeAt(pos))) {
+    pos++
+  }
+  return pos
+}
+
+/**
+ * Whether `name` (lowercase ASCII letters) is at `pos`, compared ASCII
+ * case-insensitively, followed by whitespace, `/` or `>` as an end tag that
+ * closes raw text must be.
+ */
+function tagNameAt(html: string, pos: number, name: string): boolean {
+  for (let j = 0; j < name.length; j++) {
+    // for a lowercase letter, `| 0x20` only maps its uppercase form onto it
+    if ((html.charCodeAt(pos + j) | 0x20) !== name.charCodeAt(j)) {
+      return false
     }
-    return raw
   }
-  return attrNameRegex(name).test(tag) ? '' : null
+  const code = html.charCodeAt(pos + name.length)
+  return isHtmlSpace(code) || code === 0x2F || code === 0x3E
 }
 
-/** Set an attribute in a tag string, replacing in place or appending before `>` */
-function setAttr(tag: string, name: string, value: string): string {
-  const valueRe = attrValueRegex(name)
-  if (valueRe.test(tag)) {
-    return tag.replace(valueRe, `$1$2="${escapeAttr(value)}"`)
+/**
+ * Read the tag whose name starts at `pos`, just past `<` or `</`, through the
+ * tokenizer's tag name, attribute name and attribute value states, so a `>`
+ * inside a quoted value does not end it. Returns `undefined` when the document
+ * ends inside the tag, which a browser then drops.
+ */
+function readTag(html: string, pos: number): ScannedTag | undefined {
+  const length = html.length
+  const nameStart = pos
+  while (pos < length) {
+    const code = html.charCodeAt(pos)
+    if (isHtmlSpace(code) || code === 0x2F || code === 0x3E) {
+      break
+    }
+    pos++
   }
-  const nameRe = attrNameRegex(name)
-  if (nameRe.test(tag)) {
-    return tag.replace(nameRe, `$1${name}="${escapeAttr(value)}"`)
+  const name = asciiLowercase(html.slice(nameStart, pos))
+  const attrs: TagAttr[] = []
+  let selfClosing = false
+  while (pos < length) {
+    const code = html.charCodeAt(pos)
+    if (isHtmlSpace(code)) {
+      pos++
+      continue
+    }
+    if (code === 0x2F) {
+      // only a `/` directly before `>` makes the tag self-closing
+      pos++
+      selfClosing = html.charCodeAt(pos) === 0x3E
+      continue
+    }
+    if (code === 0x3E) {
+      return { name, end: pos + 1, attrs, selfClosing }
+    }
+    // a name runs to whitespace, `/`, `>` or `=`, but its first character
+    // can be anything else, `=` included
+    const attrStart = pos++
+    while (pos < length) {
+      const next = html.charCodeAt(pos)
+      if (isHtmlSpace(next) || next === 0x2F || next === 0x3E || next === 0x3D) {
+        break
+      }
+      pos++
+    }
+    const rawName = html.slice(attrStart, pos)
+    let value: string | null = null
+    pos = skipHtmlSpace(html, pos)
+    if (html.charCodeAt(pos) === 0x3D) {
+      pos = skipHtmlSpace(html, pos + 1)
+      const quote = html.charCodeAt(pos)
+      if (quote === 0x22 || quote === 0x27) {
+        const close = html.indexOf(quote === 0x22 ? '"' : '\'', pos + 1)
+        if (close === -1) {
+          return undefined
+        }
+        value = html.slice(pos + 1, close)
+        pos = close + 1
+      }
+      else {
+        // unquoted, or empty when `>` follows the `=`
+        const valueStart = pos
+        while (pos < length) {
+          const next = html.charCodeAt(pos)
+          if (isHtmlSpace(next) || next === 0x3E) {
+            break
+          }
+          pos++
+        }
+        value = html.slice(valueStart, pos)
+      }
+    }
+    attrs.push({ name: asciiLowercase(rawName), rawName, value })
   }
-  if (!tag.endsWith('>')) {
-    return tag
-  }
-  // scanned back rather than matched, since an anchored `/(\s*\/?)>$/` backtracks
-  // quadratically over whitespace runs earlier in the tag
-  let cut = tag.length - 1
-  if (tag[cut - 1] === '/') {
-    cut--
-  }
-  while (cut > 0 && WHITESPACE_RE.test(tag[cut - 1]!)) {
-    cut--
-  }
-  return `${tag.slice(0, cut)} ${name}="${escapeAttr(value)}"${tag.slice(cut)}`
+  return undefined
 }
 
-/** Remove an attribute from a tag string */
-function removeAttr(tag: string, name: string): string {
-  return tag
-    .replace(attrValueRegex(name), '')
-    .replace(attrNameRegex(name), '')
+/** Index just past the comment that `<!--` opens at `start`, wherever the tokenizer ends it */
+function commentEnd(html: string, start: number): number {
+  const pos = start + 4
+  // `<!-->` and `<!--->` close at once
+  if (html.charCodeAt(pos) === 0x3E) {
+    return pos + 1
+  }
+  if (html.charCodeAt(pos) === 0x2D && html.charCodeAt(pos + 1) === 0x3E) {
+    return pos + 2
+  }
+  // then `-->` or `--!>`, after any number of dashes
+  for (let dash = html.indexOf('--', pos); dash !== -1; dash = html.indexOf('--', dash + 1)) {
+    let close = dash + 2
+    if (html.charCodeAt(close) === 0x21) {
+      close++
+    }
+    if (html.charCodeAt(close) === 0x3E) {
+      return close + 1
+    }
+  }
+  return html.length
 }
 
-function toPreload(tag: string): string {
-  return setAttr(setAttr(tag, 'rel', 'preload'), 'as', 'style')
+/** Index just past a DOCTYPE or bogus comment opened at `start`, which the first `>` ends */
+function bogusCommentEnd(html: string, start: number): number {
+  const end = html.indexOf('>', start + 2)
+  return end === -1 ? html.length : end + 1
+}
+
+/** Index of the `</name` end tag that closes raw text or RCDATA from `pos`, or -1 */
+function rawTextEnd(html: string, pos: number, name: string): number {
+  for (let close = html.indexOf('</', pos); close !== -1; close = html.indexOf('</', close + 2)) {
+    if (tagNameAt(html, close + 2, name)) {
+      return close
+    }
+  }
+  return -1
+}
+
+/**
+ * Index of the `</script` end tag that closes script data from `pos`, or -1.
+ * Follows the escaped and double-escaped states, in which `<!--` and a nested
+ * `<script>` keep a `</script>` from closing the element.
+ */
+function scriptDataEnd(html: string, pos: number): number {
+  const DATA = 0
+  const ESCAPED = 1
+  const DOUBLE_ESCAPED = 2
+  let state = DATA
+  for (let k = pos; k < html.length; k++) {
+    const code = html.charCodeAt(k)
+    if (code === 0x3C) {
+      if (html.charCodeAt(k + 1) === 0x2F) {
+        if (tagNameAt(html, k + 2, 'script')) {
+          if (state !== DOUBLE_ESCAPED) {
+            return k
+          }
+          state = ESCAPED
+        }
+      }
+      else if (state === DATA) {
+        if (html.startsWith('<!--', k)) {
+          state = ESCAPED
+          // step onto the dashes only, so `<!-->` and `<!--->` leave it again
+          k++
+        }
+      }
+      else if (state === ESCAPED && tagNameAt(html, k + 1, 'script')) {
+        state = DOUBLE_ESCAPED
+      }
+    }
+    else if (code === 0x2D && state !== DATA && html.startsWith('-->', k)) {
+      state = DATA
+      k += 2
+    }
+  }
+  return -1
+}
+
+/**
+ * Tokenize the document head as a browser with scripting enabled does, up to
+ * whatever ends it: text, an element that belongs in the body, `</head>`,
+ * `</body>` or `</html>`. A head holds no foreign content, and the only
+ * tokenizer states its elements switch to are the raw text, RCDATA and script
+ * data handled here, so every `<link>` this returns is one a browser parses as
+ * a tag, and never text inside a comment, raw text or another tag's attribute
+ * value. Anything else, such as `<template>`, ends the scan early, leaving the
+ * links after it alone.
+ */
+function scanHead(html: string): HeadScan {
+  const links: LinkTag[] = []
+  const length = html.length
+  // a byte order mark is not document content
+  let i = html.charCodeAt(0) === 0xFEFF ? 1 : 0
+  while (i < length) {
+    const lt = html.indexOf('<', i)
+    const textEnd = lt === -1 ? length : lt
+    for (; i < textEnd; i++) {
+      if (!isHtmlSpace(html.charCodeAt(i))) {
+        // text other than whitespace starts the body
+        return { links, headClose: -1 }
+      }
+    }
+    if (lt === -1) {
+      break
+    }
+
+    const next = html.charCodeAt(i + 1)
+    if (next === 0x21) {
+      // `<!DOCTYPE` and other markup declarations outside foreign content end at the first `>`
+      i = html.startsWith('<!--', i) ? commentEnd(html, i) : bogusCommentEnd(html, i)
+      continue
+    }
+    if (next === 0x3F) {
+      i = bogusCommentEnd(html, i)
+      continue
+    }
+    if (next === 0x2F) {
+      const first = html.charCodeAt(i + 2)
+      if (!isAsciiAlpha(first)) {
+        // `</>` is dropped, and anything else that opens no tag name is a bogus comment
+        i = first === 0x3E ? i + 3 : bogusCommentEnd(html, i)
+        continue
+      }
+      const tag = readTag(html, i + 2)
+      if (!tag) {
+        break
+      }
+      if (tag.name === 'head') {
+        return { links, headClose: i }
+      }
+      if (tag.name === 'body' || tag.name === 'html' || tag.name === 'br') {
+        break
+      }
+      // any other end tag is ignored in the head
+      i = tag.end
+      continue
+    }
+    if (!isAsciiAlpha(next)) {
+      // a `<` that opens no tag is text
+      break
+    }
+
+    const tag = readTag(html, i + 1)
+    if (!tag || !HEAD_ELEMENTS.has(tag.name)) {
+      break
+    }
+    if (tag.name === 'link') {
+      links.push({ start: i, end: tag.end, attrs: tag.attrs, selfClosing: tag.selfClosing })
+    }
+    i = tag.end
+    if (tag.name === 'script' || HEAD_TEXT_ELEMENTS.has(tag.name)) {
+      const close = tag.name === 'script' ? scriptDataEnd(html, i) : rawTextEnd(html, i, tag.name)
+      if (close === -1) {
+        break
+      }
+      i = close
+    }
+  }
+  return { links, headClose: -1 }
+}
+
+/** The raw value of the first attribute named `name` (as a browser keeps the first of duplicates), `''` if it has none, or `null` if absent */
+function attrValue(attrs: TagAttr[], name: string): string | null {
+  const attr = attrs.find(attr => attr.name === name)
+  return attr ? attr.value ?? '' : null
+}
+
+/** Whether an attribute value is `keyword`, compared ASCII case-insensitively */
+function isKeyword(value: string | null, keyword: string): boolean {
+  return value !== null && asciiLowercase(value) === keyword
+}
+
+/** Set an attribute, replacing the first of that name in place or adding it at the end */
+function withAttr(attrs: TagAttr[], name: string, value: string): TagAttr[] {
+  const index = attrs.findIndex(attr => attr.name === name)
+  if (index === -1) {
+    return [...attrs, { name, rawName: name, value }]
+  }
+  const next = attrs.slice()
+  next[index] = { ...attrs[index]!, value }
+  return next
+}
+
+function withoutAttr(attrs: TagAttr[], name: string): TagAttr[] {
+  return attrs.filter(attr => attr.name !== name)
+}
+
+function toPreload(attrs: TagAttr[]): TagAttr[] {
+  return withAttr(withAttr(attrs, 'rel', 'preload'), 'as', 'style')
+}
+
+/**
+ * Write a `<link>` tag from parsed attributes. Every value is double-quoted
+ * with `"`, `<` and `>` escaped, which leaves what it decodes to unchanged,
+ * so the tag parses back to the same attributes wherever it is placed, and
+ * its only `<` and `>` are its own: it can't close an enclosing `<noscript>`.
+ * Duplicates, which a browser ignores, are dropped, and so are names that
+ * only malformed markup produces: those holding `<`, and those starting with
+ * `=`, which would otherwise read as the value of a preceding attribute
+ * written without one.
+ */
+function serializeLink(attrs: TagAttr[], selfClosing: boolean): string {
+  let out = '<link'
+  const seen = new Set<string>()
+  for (const attr of attrs) {
+    if (seen.has(attr.name) || attr.rawName[0] === '=' || attr.rawName.includes('<')) {
+      continue
+    }
+    seen.add(attr.name)
+    out += ` ${attr.rawName}`
+    if (attr.value !== null) {
+      out += `="${attr.value.replace(ATTR_ESCAPE_RE, char => ATTR_ESCAPES[char]!)}"`
+    }
+  }
+  return out + (selfClosing ? '/>' : '>')
+}
+
+/**
+ * Where to append to the body: before a `</body>` that only whitespace and
+ * `</html>` follow, and otherwise at the end of the document, which a browser
+ * also appends to the body. Text such as `</body>` inside a later comment,
+ * script or attribute value is never taken for the end of the body.
+ */
+function bodyAppendIndex(html: string): number {
+  let end = skipHtmlSpaceBackward(html, html.length)
+  const htmlClose = endTagBefore(html, end, 'html')
+  if (htmlClose !== -1) {
+    end = skipHtmlSpaceBackward(html, htmlClose)
+  }
+  const bodyClose = endTagBefore(html, end, 'body')
+  return bodyClose === -1 ? html.length : bodyClose
+}
+
+function skipHtmlSpaceBackward(html: string, end: number): number {
+  while (end > 0 && isHtmlSpace(html.charCodeAt(end - 1))) {
+    end--
+  }
+  return end
+}
+
+/** Start of a `</name>` end tag, whitespace allowed before its `>`, that ends right at `end`, or -1 */
+function endTagBefore(html: string, end: number, name: string): number {
+  if (html.charCodeAt(end - 1) !== 0x3E) {
+    return -1
+  }
+  const start = skipHtmlSpaceBackward(html, end - 1) - name.length - 2
+  if (start < 0 || html.charCodeAt(start) !== 0x3C || html.charCodeAt(start + 1) !== 0x2F) {
+    return -1
+  }
+  for (let j = 0; j < name.length; j++) {
+    if ((html.charCodeAt(start + 2 + j) | 0x20) !== name.charCodeAt(j)) {
+      return -1
+    }
+  }
+  return start
 }
 
 // scanned rather than matched, since `/[?#].*$/` backtracks quadratically on a
@@ -1150,12 +1506,11 @@ export function createProcessor(plans: Array<CompiledSheet | CompactPlan>, optio
 
   function skippedSheets(html: string): Set<CompiledSheet> | undefined {
     let skipped: Set<CompiledSheet> | undefined
-    for (const match of html.matchAll(LINK_TAG_RE)) {
-      const tag = match[0]
-      if (!REL_STYLESHEET_RE.test(tag) || getAttr(tag, 'data-beasties-skip') === null) {
+    for (const { attrs } of scanHead(html).links) {
+      if (!isKeyword(attrValue(attrs, 'rel'), 'stylesheet') || attrValue(attrs, 'data-beasties-skip') === null) {
         continue
       }
-      const href = getAttr(tag, 'href')
+      const href = attrValue(attrs, 'href')
       const sheet = href ? sheetForHref(sheets, href) : undefined
       if (sheet) {
         (skipped ??= new Set()).add(sheet)
@@ -1196,22 +1551,23 @@ export function createProcessor(plans: Array<CompiledSheet | CompactPlan>, optio
     const fontPreloads = new Set<string>()
     const existingFontPreloads = new Set<string>()
     let isFirstSheet = true
+    const head = scanHead(html)
 
-    for (const match of html.matchAll(LINK_TAG_RE)) {
-      const tag = match[0]
-      if (!REL_STYLESHEET_RE.test(tag)) {
-        if (REL_PRELOAD_RE.test(tag) && AS_FONT_RE.test(tag)) {
-          const preloaded = getAttr(tag, 'href')
+    for (const { start, end, attrs, selfClosing } of head.links) {
+      const rel = attrValue(attrs, 'rel')
+      if (!isKeyword(rel, 'stylesheet')) {
+        if (isKeyword(rel, 'preload') && isKeyword(attrValue(attrs, 'as'), 'font')) {
+          const preloaded = attrValue(attrs, 'href')
           if (preloaded) {
             existingFontPreloads.add(preloaded)
           }
         }
         continue
       }
-      if (getAttr(tag, 'data-beasties-skip') !== null) {
+      if (attrValue(attrs, 'data-beasties-skip') !== null) {
         continue
       }
-      const href = getAttr(tag, 'href')
+      const href = attrValue(attrs, 'href')
       if (!href) {
         continue
       }
@@ -1230,8 +1586,7 @@ export function createProcessor(plans: Array<CompiledSheet | CompactPlan>, optio
         fontPreloads.add(preload)
       }
 
-      const start = match.index
-      const end = start + tag.length
+      const tag = html.slice(start, end)
       if (firstLinkIndex === -1) {
         firstLinkIndex = start
       }
@@ -1246,8 +1601,11 @@ export function createProcessor(plans: Array<CompiledSheet | CompactPlan>, optio
         continue
       }
 
-      const rawMedia = getAttr(tag, 'media')
+      const rawMedia = attrValue(attrs, 'media')
       const media = rawMedia && isSafeMediaValue(rawMedia) ? rawMedia : undefined
+      // edited and copied tags are written from the parsed attributes, so a
+      // value that merely contains attribute-like text is never edited
+      const write = (edited: TagAttr[]) => serializeLink(edited, selfClosing)
       let newTag = tag
       let noscriptFallback = false
       let scriptAfter: string | undefined
@@ -1257,45 +1615,41 @@ export function createProcessor(plans: Array<CompiledSheet | CompactPlan>, optio
         newTag = ''
       }
       else if (strategy === 'media-script') {
-        newTag = setAttr(setAttr(tag, 'media', 'print'), DEFERRED_MEDIA_ATTR, media || 'all')
+        newTag = write(withAttr(withAttr(attrs, 'media', 'print'), DEFERRED_MEDIA_ATTR, media || 'all'))
         deferredMedia = true
         noscriptFallback = true
       }
       else if (strategy === 'media') {
-        newTag = setAttr(setAttr(tag, 'media', 'print'), 'onload', `this.media='${media || 'all'}'`)
+        newTag = write(withAttr(withAttr(attrs, 'media', 'print'), 'onload', `this.media='${media || 'all'}'`))
         noscriptFallback = true
       }
       else if (strategy === 'swap') {
-        newTag = toPreload(setAttr(tag, 'onload', 'this.rel=\'stylesheet\''))
+        newTag = write(toPreload(withAttr(attrs, 'onload', 'this.rel=\'stylesheet\'')))
         noscriptFallback = true
       }
       else if (strategy === 'swap-high') {
-        newTag = setAttr(setAttr(setAttr(setAttr(tag, 'rel', 'alternate stylesheet preload'), 'title', 'styles'), 'as', 'style'), 'onload', 'this.title=\'\';this.rel=\'stylesheet\'')
+        newTag = write(withAttr(withAttr(withAttr(withAttr(attrs, 'rel', 'alternate stylesheet preload'), 'title', 'styles'), 'as', 'style'), 'onload', 'this.title=\'\';this.rel=\'stylesheet\''))
         noscriptFallback = true
       }
       else if (strategy === 'swap-low') {
-        newTag = setAttr(setAttr(setAttr(tag, 'rel', 'alternate stylesheet'), 'title', 'styles'), 'onload', 'this.title=\'\';this.rel=\'stylesheet\'')
+        newTag = write(withAttr(withAttr(withAttr(attrs, 'rel', 'alternate stylesheet'), 'title', 'styles'), 'onload', 'this.title=\'\';this.rel=\'stylesheet\''))
         noscriptFallback = true
       }
       else if (strategy === 'js' || strategy === 'js-lazy') {
         const preamble = isFirstSheet ? (strategy === 'js-lazy' ? CSS_LOADER_LAZY_PREAMBLE : CSS_LOADER_PREAMBLE) : ''
         scriptAfter = `<script${nonceAttr} data-href="${escapeAttr(href)}" data-media="${escapeAttr(media || 'all')}">${preamble}${CSS_LOADER_INVOKE}</script>`
-        newTag = toPreload(tag)
+        newTag = write(toPreload(attrs))
         noscriptFallback = true
       }
       else {
         // default: preload link in place, stylesheet link moved to end of body
-        bodyAppends.push(removeAttr(tag, 'id'))
-        newTag = toPreload(tag)
+        bodyAppends.push(write(withoutAttr(attrs, 'id')))
+        newTag = write(toPreload(attrs))
       }
 
-      if (
-        options.noscriptFallback !== false
-        && noscriptFallback
-        // don't emit the URL inside <noscript> if it could terminate the block early
-        && !href.includes('</noscript>')
-      ) {
-        edits.push({ start: end, end, text: `<noscript>${removeAttr(tag, 'id')}</noscript>` })
+      if (options.noscriptFallback !== false && noscriptFallback) {
+        // a written tag's only `<` is its own, so it can't close the <noscript> early
+        edits.push({ start: end, end, text: `<noscript>${write(withoutAttr(attrs, 'id'))}</noscript>` })
       }
 
       if (scriptAfter) {
@@ -1333,15 +1687,13 @@ export function createProcessor(plans: Array<CompiledSheet | CompactPlan>, optio
     if (headInsertions.length > 0) {
       let insertAt = firstLinkIndex
       if (insertAt === -1) {
-        const headClose = html.match(/<\/head\s*>/i)
-        insertAt = headClose?.index ?? 0
+        insertAt = head.headClose === -1 ? 0 : head.headClose
       }
       edits.push({ start: insertAt, end: insertAt, text: headInsertions.join('') })
     }
 
     if (bodyAppends.length > 0) {
-      const bodyClose = lastIndexOfRe(html, /<\/body\s*>/gi)
-      const insertAt = bodyClose === -1 ? html.length : bodyClose
+      const insertAt = bodyAppendIndex(html)
       edits.push({ start: insertAt, end: insertAt, text: bodyAppends.join('') })
     }
 
@@ -1349,12 +1701,4 @@ export function createProcessor(plans: Array<CompiledSheet | CompactPlan>, optio
   }
 
   return { process, extract }
-}
-
-function lastIndexOfRe(html: string, re: RegExp): number {
-  let last = -1
-  for (const match of html.matchAll(re)) {
-    last = match.index
-  }
-  return last
 }
