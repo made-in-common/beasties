@@ -9,7 +9,7 @@
     },
     "packageManager": {
       "name": "pnpm",
-      "version": "12.29.0",
+      "version": "12.31.0",
       "onFail": "download"
     }
   },
@@ -54,8 +54,8 @@
     "installed-check": "11.0.0",
     "jsdom": "30.1.3",
     "knip": "6.56.0",
-    "lint-staged": "17.7.0",
-    "pkg-pr-new": "0.0.95",
+    "lint-staged": "17.7.1",
+    "pkg-pr-new": "0.0.96",
     "simple-git-hooks": "2.14.0",
     "typescript": "6.0.3",
     "vitest": "4.1.12"
